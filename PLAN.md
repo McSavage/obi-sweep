@@ -8,7 +8,7 @@ Owner: Daniel (GitHub: McSavage)
 Repo: github.com/McSavage/obi-sweep (branch `main`)
 Hardware: Optiplex (Dell OptiPlex 7050, i7, 4 cores / 8 threads, Linux Mint 22.x, integrated graphics only) as compute node; Windows 11 as client (VS Code over SSH, IB Gateway).
 
-Last updated: 2026-11-24 (split-environment revision)
+Last updated: 2026-12-01 (LOBSTER sanity check done)
 
 ---
 
@@ -22,14 +22,18 @@ Last updated: 2026-11-24 (split-environment revision)
 | Split environments (`.venv`, `.venv-ft`) | Done, GIL confirmed off in `.venv-ft` |
 | Repo pushed to GitHub, `data/` ignored | Done |
 | LOBSTER AMZN level-10 sample unzipped | Done |
-| File sanity check (row counts, columns) | **Next** |
-| Phase 1: ingest, features, pure-Python sim | Not started |
+| File sanity check (row counts, columns) | Done, see Findings |
+| Phase 1: ingest, features, pure-Python sim | **Next** |
 
 ## Findings log (copy each into NOTES.md as it happens)
 
 - 2026-11-24: Polars and DuckDB have no cp314t or cp315t wheels. NumPy and PyArrow do.
 - 2026-11-24: Polars source build for 3.14t was OOM-killed (SIGKILL) on the 7050. Do not build Polars from source on this box.
 - 2026-11-24: Decision: split pipeline. Features on standard 3.14, sweep on free-threaded 3.14t.
+- 2026-12-01: LOBSTER AMZN 2012-06-21 level-10 sample is clean. 269,748 rows in both files, 6 and 40 columns, timestamps 34200.017 to 57599.959 and never decreasing. No halts (type 7), no dummy prices (±9999999999), no zero sizes, no crossed or locked books. Message types: 131,954 submits, 2,917 partial cancels, 123,458 deletes, 8,974 visible executions, 2,445 hidden executions.
+- 2026-12-01: 8,483 rows share a timestamp with the previous row. Keep file order as the event sequence, and do not sort by time alone.
+- 2026-12-01: Each orderbook row is the book *after* its message (checked on rows 1-3). L1 spread is 1 to 77 ticks, with a mean of 13.1. Price range is $220.51 to $226.04.
+- 2026-12-01: Trade sign comes from the ReadMe: when an execution's direction is -1 (a sell limit order was hit), the trade was buyer-initiated, and the reverse for +1. Use the negated direction as the aggressor sign.
 
 ---
 
@@ -171,7 +175,7 @@ Expect equal row counts, 6 columns in the message file, 40 in the orderbook file
 | 2 | order_id | |
 | 3 | size | shares |
 | 4 | price | dollars x 10000 |
-| 5 | direction | 1 buy order, -1 sell order |
+| 5 | direction | 1 buy order, -1 sell order. For executions this is the side of the resting order, so aggressor sign = -direction |
 
 **orderbook file** (`*_orderbook_10.csv`), no header, repeating per level:
 `ask_px_1, ask_sz_1, bid_px_1, bid_sz_1, ask_px_2, ...`
@@ -542,8 +546,8 @@ README order:
 
 ## 10. Next session checklist
 
-- [ ] LOBSTER file sanity check (3.1), compare with the zip's README
-- [ ] Decide NaN handling for empty-touch rows
+- [x] LOBSTER file sanity check (3.1), compare with the zip's README
+- [ ] Decide NaN handling for empty-touch rows (this file has none, but ingest should still map ±9999999999 to null for other samples)
 - [ ] `scripts/gil_check.py` committed, run in both envs
 - [ ] `scripts/ingest_lobster.py` (standard env) writes book Parquet
 - [ ] `scripts/build_features.py` writes features Parquet
