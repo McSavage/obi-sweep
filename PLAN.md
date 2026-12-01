@@ -5,7 +5,31 @@ A small research platform that tests a top-of-book imbalance signal across thous
 Origin story: an L3-book gradient idea demoed to the quants at First Boston during NASDAQ market-making days, rebuilt with 2026 tooling.
 
 Owner: Daniel (GitHub: McSavage)
-Hardware: Optiplex (Dell OptiPlex 7050, Linux Mint, integrated graphics only) as compute node; Windows 11 as client (VS Code over SSH, IB Gateway).
+Repo: github.com/McSavage/obi-sweep (branch `main`)
+Hardware: Optiplex (Dell OptiPlex 7050, i7, 4 cores / 8 threads, Linux Mint 22.x, integrated graphics only) as compute node; Windows 11 as client (VS Code over SSH, IB Gateway).
+
+Last updated: 2026-11-24 (split-environment revision)
+
+---
+
+## 0. Status
+
+| Item | Status |
+|---|---|
+| System packages, uv, Rust | Done |
+| Interpreters 3.14, 3.14t, 3.15, 3.15t | Done |
+| Wheel probe on free-threaded builds | Done, see Findings |
+| Split environments (`.venv`, `.venv-ft`) | Done, GIL confirmed off in `.venv-ft` |
+| Repo pushed to GitHub, `data/` ignored | Done |
+| LOBSTER AMZN level-10 sample unzipped | Done |
+| File sanity check (row counts, columns) | **Next** |
+| Phase 1: ingest, features, pure-Python sim | Not started |
+
+## Findings log (copy each into NOTES.md as it happens)
+
+- 2026-11-24: Polars and DuckDB have no cp314t or cp315t wheels. NumPy and PyArrow do.
+- 2026-11-24: Polars source build for 3.14t was OOM-killed (SIGKILL) on the 7050. Do not build Polars from source on this box.
+- 2026-11-24: Decision: split pipeline. Features on standard 3.14, sweep on free-threaded 3.14t.
 
 ---
 
@@ -13,71 +37,76 @@ Hardware: Optiplex (Dell OptiPlex 7050, Linux Mint, integrated graphics only) as
 
 Produce a public repo whose README opens with one benchmark table:
 
-| Fill simulator | Standard Python, threads | Free-threaded Python, threads | Processes (baseline) |
+| Fill simulator | Standard 3.14, threads | Free-threaded 3.14t, threads | Processes (baseline) |
 |---|---|---|---|
 | Pure Python loop | runs/sec | runs/sec | runs/sec |
 | Rust kernel (PyO3) | runs/sec | runs/sec | runs/sec |
 
 Plus:
-- A thread-scaling curve (1, 2, 4, 8 workers). The 7050 has 4 cores (8 threads if i7), so the curve will flatten there. Say so.
+- A thread-scaling curve (1, 2, 4, 8 workers). The box has 4 physical cores and 8 hardware threads, so expect scaling to bend between 4 and 8 (hyperthreads share a core). Say so in the README.
 - py-spy flamegraphs before and after the Rust port.
-- A results chart showing at what spread/cost the edge disappears.
+- A results chart showing at what fee/spread the edge disappears.
 
 What it demonstrates, mapped to the req:
 
 | Req bullet | Demo piece |
 |---|---|
 | Thousands of simulations in parallel | The parameter sweep |
-| Arrow, Polars, DuckDB, tick-level history | Partitioned Parquet, lazy scans, `join_asof` |
+| Arrow, Polars, DuckDB, tick-level history | Partitioned Parquet, Polars features, Arrow hand-off between runtimes |
 | Rust kernels via PyO3 | `fill_sim` crate |
-| Free-threaded concurrency | The benchmark table |
-| uv/ruff hygiene, benchmarking over assuming | uv, ruff, pytest, py-spy, CI |
+| Free-threaded concurrency | The benchmark table, plus the split-runtime finding |
+| uv/ruff hygiene, benchmarking over assuming | uv, ruff, pytest, py-spy, wheel probe before committing |
 | Research as a systems problem | Point-in-time joins, runtime vs. iteration speed |
 
 Out of scope: CUDA, JAX, Triton, Kafka, Ray, Kubernetes, kdb+. Optional later: one JAX row on rented GPU time.
 
 ---
 
-## 2. Evening 0: environment and the risk check (today)
+## 2. Architecture: two runtimes, Parquet in between
 
-The main risk is that a dependency re-enables the GIL on the free-threaded build. Find out first.
-
-### 2.1 System packages
-
-```bash
-sudo apt update
-sudo apt install -y build-essential pkg-config git curl
+```
+.venv     standard CPython 3.14     polars, duckdb, pyarrow, numpy
+          ingest_lobster.py  ->  data/parquet/book/...
+          build_features.py  ->  data/parquet/features/...
+                                        |
+                                   Parquet (Arrow)
+                                        |
+.venv-ft  free-threaded 3.14t       pyarrow, numpy, fill_sim (Rust)
+          run_sweep.py reads features once, shares arrays across threads
+          ->  results/bench.parquet, results/sweep.parquet
 ```
 
-### 2.2 uv and Rust
+Rules:
+- The free-threaded environment never gets Polars or DuckDB until they ship `t` wheels. Re-run the probe (2.3) every month or so; when they land, record it as a finding.
+- Every install into `.venv-ft` uses `--no-build`, so nothing can trigger a source compile.
+- The standard-Python benchmark column runs `run_sweep.py` from `.venv`, which also has numpy and pyarrow. Same script, same inputs, different interpreter.
+
+### 2.1 Environment reference (already set up)
 
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source ~/.bashrc
-uv --version && rustc --version && cargo --version
-```
+cd ~/dev/obi-sweep
 
-### 2.3 Interpreters
-
-```bash
-uv python install 3.14 3.14t 3.15 3.15t
-uv python list --only-installed
-```
-
-### 2.4 Project skeleton
-
-```bash
-mkdir -p ~/dev/obi-sweep && cd ~/dev/obi-sweep
-git init
-uv init --python 3.14t
+# standard project environment (uv manages it)
+uv python pin 3.14
 uv add polars pyarrow duckdb numpy
 uv add --dev ruff pytest py-spy maturin
+
+# free-threaded environment (managed by hand)
+uv venv .venv-ft --python 3.14t
+uv pip install --python .venv-ft --no-build numpy pyarrow
 ```
 
-### 2.5 The GIL check
+How to run things:
 
-Save as `scripts/gil_check.py`:
+| Task | Command |
+|---|---|
+| Anything in the standard env | `uv run python scripts/<name>.py` |
+| Anything in the free-threaded env | `.venv-ft/bin/python scripts/<name>.py` |
+| Add a package to the free-threaded env | `uv pip install --python .venv-ft --no-build <pkg>` |
+
+### 2.2 GIL check
+
+`scripts/gil_check.py`:
 
 ```python
 import sys, sysconfig
@@ -86,43 +115,58 @@ print("version:", sys.version)
 print("free-threaded build:", bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
 print("GIL enabled at start:", sys._is_gil_enabled())
 
-import numpy, pyarrow, polars, duckdb  # noqa: E401,F401
+import numpy, pyarrow  # noqa: E401,F401
+try:
+    import fill_sim  # noqa: F401
+    print("fill_sim imported")
+except ImportError:
+    print("fill_sim not built yet")
 
 print("GIL enabled after imports:", sys._is_gil_enabled())
 ```
 
-Run against each interpreter:
+Run in both environments. Expected: `.venv` prints True, `.venv-ft` prints False. Re-run after every new dependency or Rust build in `.venv-ft`.
+
+### 2.3 Wheel probe (re-run occasionally)
 
 ```bash
 for v in 3.14t 3.15t; do
-  echo "== $v =="
-  uv run --python $v --with polars --with pyarrow --with duckdb --with numpy \
-    python scripts/gil_check.py
+  uv venv /tmp/probe-$v --python $v -q
+  for p in numpy pyarrow duckdb polars; do
+    if uv pip install -q --dry-run --python /tmp/probe-$v --no-build $p >/dev/null 2>&1; then
+      echo "$v  $p  wheel OK"
+    else
+      echo "$v  $p  NO WHEEL"
+    fi
+  done
 done
 ```
-
-Decision:
-- "GIL enabled after imports: False" on 3.14t or 3.15t: use that one. Prefer whichever has every wheel.
-- If an import flips it to True: note which library. Try `PYTHON_GIL=0` to force it off and see if things still work. Record the result either way. It is a legitimate README finding.
-- If a wheel will not install at all on the `t` build: drop that library from the hot path (DuckDB is the most optional).
-
-Record the outcome in `NOTES.md` before moving on.
 
 ---
 
 ## 3. Data
 
-### 3.1 Primary: LOBSTER sample files (free)
+### 3.1 Primary: LOBSTER sample files (free, in hand)
 
-Source: lobsterdata.com, "Data Samples" page. Free one-day NASDAQ samples (e.g. AMZN, AAPL, GOOG, INTC, MSFT, June 21, 2012) at book depths 1, 5, 10.
+AMZN level-10 sample, unzipped in `data/raw/lobster/`. Two CSVs with the same row count, one row per book event.
 
-Each sample has two CSVs with the same row count, one row per book event:
+**First thing on return:** sanity check.
+
+```bash
+cd ~/dev/obi-sweep/data/raw/lobster
+ls -lh
+wc -l *message_10.csv *orderbook_10.csv
+head -3 *message_10.csv
+head -3 *orderbook_10.csv | cut -c1-120
+```
+
+Expect equal row counts, 6 columns in the message file, 40 in the orderbook file. Verify against the README in the zip; it is authoritative over this table.
 
 **message file** (`*_message_10.csv`), no header:
 
 | col | name | notes |
 |---|---|---|
-| 0 | time | seconds after midnight, decimal (nanosecond precision) |
+| 0 | time | seconds after midnight, decimal (about 34200 at the open) |
 | 1 | type | 1 submit, 2 partial cancel, 3 delete, 4 visible execution, 5 hidden execution, 7 trading halt |
 | 2 | order_id | |
 | 3 | size | shares |
@@ -132,13 +176,12 @@ Each sample has two CSVs with the same row count, one row per book event:
 **orderbook file** (`*_orderbook_10.csv`), no header, repeating per level:
 `ask_px_1, ask_sz_1, bid_px_1, bid_sz_1, ask_px_2, ...`
 
-Verify the column layout against the README that ships in the zip before trusting this table.
-
 Layout on disk:
 
 ```
-data/raw/lobster/            # untouched zips and CSVs
-data/parquet/book/symbol=AMZN/date=2012-06-21/part-0.parquet
+data/raw/lobster/                                    # untouched zip + CSVs
+data/parquet/book/symbol=AMZN/date=2012-06-21/       # ingested, standard env
+data/parquet/features/symbol=AMZN/date=2012-06-21/   # features, standard env
 ```
 
 ### 3.2 Secondary (later phases)
@@ -155,39 +198,51 @@ data/parquet/book/symbol=AMZN/date=2012-06-21/part-0.parquet
 
 ```
 obi-sweep/
-  pyproject.toml
+  pyproject.toml           # standard env deps (uv)
+  .python-version          # 3.14
+  .venv/                   # standard env (gitignored)
+  .venv-ft/                # free-threaded env (gitignored)
   README.md
   NOTES.md                 # findings log, one dated line per finding
   PLAN.md                  # this file
   scripts/
     gil_check.py
-    ingest_lobster.py      # CSV -> partitioned Parquet
-    run_sweep.py           # benchmark harness
+    ingest_lobster.py      # standard env: CSV -> book Parquet
+    build_features.py      # standard env: book -> features Parquet
+    run_sweep.py           # either env: benchmark harness
   src/obi_sweep/
     __init__.py
-    features.py            # Polars: imbalance, mid, spread
-    sim_py.py              # pure-Python fill simulator
-    sweep.py               # param grid, executors, timing
+    features.py            # Polars (standard env only)
+    io.py                  # pyarrow loaders (both envs)
+    sim_py.py              # pure-Python fill simulator (both envs)
+    sweep.py               # param grid, executors, timing (both envs)
   rust/fill_sim/
     Cargo.toml
     pyproject.toml         # maturin
     src/lib.rs
   tests/
     test_sim_parity.py     # Python and Rust sims must agree
-  results/                 # parquet + charts + flamegraphs (gitignored except summary)
+  data/                    # gitignored
+  results/                 # parquet + charts + flamegraphs
 ```
+
+Import rule: anything that runs in `.venv-ft` (`io.py`, `sim_py.py`, `sweep.py`, `run_sweep.py`) must not import Polars or DuckDB, even indirectly. Keep `features.py` separate.
 
 ---
 
 ## 5. Phase 1 (weekend 1): ingest, features, pure-Python sim, first row
 
-### 5.1 Ingest
+### 5.1 Ingest (standard env)
 
-`scripts/ingest_lobster.py`: read message and orderbook CSVs with `pl.read_csv(has_header=False)`, name columns, horizontally concat, convert price to float dollars, add `symbol` and `date`, write partitioned Parquet with `write_parquet(..., partition_by=[...])` or pyarrow datasets.
+`scripts/ingest_lobster.py`: read message and orderbook CSVs with `pl.read_csv(has_header=False)`, name columns, horizontally concat, convert prices to float dollars, add `symbol` and `date`, write Parquet under `data/parquet/book/symbol=.../date=.../`.
 
-### 5.2 Features (`features.py`)
+```bash
+uv run python scripts/ingest_lobster.py
+```
 
-Level-1 imbalance, mid, spread, computed lazily:
+### 5.2 Features (standard env)
+
+`src/obi_sweep/features.py`, called by `scripts/build_features.py`:
 
 ```python
 import polars as pl
@@ -206,9 +261,29 @@ def level1_features(path: str) -> pl.DataFrame:
     )
 ```
 
+Write the result to `data/parquet/features/symbol=AMZN/date=2012-06-21/part-0.parquet`. This file is the contract between the two runtimes.
+
 Stretch: depth-weighted imbalance over levels 1 to 5 (closer to the original "gradient" idea).
 
-### 5.3 Pure-Python simulator (`sim_py.py`)
+### 5.3 Loader (both envs)
+
+`src/obi_sweep/io.py`, pyarrow only:
+
+```python
+import pyarrow.parquet as pq
+
+def load_features(path: str):
+    t = pq.read_table(path, columns=["imb", "bid_px_1", "ask_px_1"])
+    return (
+        t.column("imb").to_numpy(),
+        t.column("bid_px_1").to_numpy(),
+        t.column("ask_px_1").to_numpy(),
+    )
+```
+
+Load once per process. Threads share these arrays (read-only). The pure-Python sim gets `.tolist()` copies so it measures interpreter speed, not NumPy element access.
+
+### 5.4 Pure-Python simulator (both envs)
 
 Deliberately branchy and sequential: the workload that belongs in Rust.
 
@@ -257,11 +332,11 @@ def simulate(imb, bid, ask, p: Params) -> Result:
     return Result(p, pnl, trades, wins)
 ```
 
-Pass plain Python lists (from `series.to_list()`) for the pure-Python version so it measures interpreter speed, not NumPy element access.
+Note: `imb` can be NaN if both sizes are zero (empty touch). Decide in features.py whether to drop or fill those rows, and record the choice.
 
-### 5.4 Sweep and harness (`sweep.py`, `run_sweep.py`)
+### 5.5 Sweep and harness (both envs)
 
-Grid, for example: `thr` in 20 values from 0.1 to 0.9, `hold` in 10 values from 5 to 500 events, `fee` in 5 values from 0 to 0.005. That is 1,000 runs. Scale up once timing is known.
+Grid, for example: `thr` 20 values from 0.1 to 0.86, `hold` 10 values from 5 to 500 events, `fee` 5 values from 0 to 0.005. That is 1,000 runs. Scale up once timing is known.
 
 ```python
 import time
@@ -281,38 +356,47 @@ def run(executor_cls, workers, fn, params):
     return results, time.perf_counter() - t0
 ```
 
-`fn` closes over the shared arrays for threads. For processes, load the arrays in a pool initializer (each process gets its own copy, which is the point of the comparison).
+For threads, `fn` closes over the shared arrays. For processes, load the arrays in a pool initializer (each process gets its own copy, which is the point of the comparison).
 
 Run the matrix:
 
 ```bash
-for v in 3.14 3.14t; do
+PY_STD=".venv/bin/python"
+PY_FT=".venv-ft/bin/python"
+
+for PY in $PY_STD $PY_FT; do
   for w in 1 2 4 8; do
-    uv run --python $v python scripts/run_sweep.py --sim py --executor thread --workers $w
+    $PY scripts/run_sweep.py --sim py --executor thread --workers $w
   done
-  uv run --python $v python scripts/run_sweep.py --sim py --executor process --workers 4
+  $PY scripts/run_sweep.py --sim py --executor process --workers 4
 done
 ```
 
-Write each run's timing to `results/bench.parquet` with columns: `interpreter, gil_enabled, sim, executor, workers, n_runs, seconds, runs_per_sec`. Always record `sys._is_gil_enabled()` at runtime, not the interpreter name.
+Append each run's timing to `results/bench.parquet` (pyarrow) with columns: `interpreter, gil_enabled, sim, executor, workers, n_runs, seconds, runs_per_sec`. Always record `sys._is_gil_enabled()` at runtime, not the interpreter name.
 
-Expected (to be confirmed, not assumed): standard Python threads show little or no scaling on the pure-Python sim; free-threaded threads scale toward the core count.
+Expected (to be confirmed, not assumed): standard-Python threads show little or no scaling on the pure-Python sim; free-threaded threads scale toward 4, then flatten toward 8.
+
+For final README numbers, run from a plain `ssh` session in Windows Terminal with VS Code disconnected.
 
 Profile one run:
 
 ```bash
-uv run --python 3.14t py-spy record -o results/flame_py.svg -- \
-  python scripts/run_sweep.py --sim py --executor thread --workers 1 --n 50
+.venv/bin/py-spy record -o results/flame_py.svg -- \
+  .venv-ft/bin/python scripts/run_sweep.py --sim py --executor thread --workers 1 --n 50
 ```
+
+(py-spy lives in the standard env but can profile any Python process.)
 
 ---
 
 ## 6. Phase 2 (weekend 2): Rust kernel, second row
 
+Building our own small crate is fine on this box. Only Polars-sized builds hit the memory limit.
+
 ### 6.1 Crate
 
 ```bash
-cd rust && cargo new --lib fill_sim && cd fill_sim
+mkdir -p rust && cd rust && cargo new --lib fill_sim && cd fill_sim
 ```
 
 `Cargo.toml` essentials:
@@ -327,7 +411,7 @@ pyo3 = { version = "*", features = ["extension-module"] }
 numpy = "*"
 ```
 
-Pin `pyo3` and `numpy` to matching current versions (the numpy crate tracks PyO3 releases). Check crates.io the day you build.
+Pin `pyo3` and `numpy` to matching current versions (the numpy crate tracks PyO3 releases) and confirm the PyO3 release supports 3.14t. Check crates.io and the PyO3 changelog the day you build.
 
 `src/lib.rs` sketch:
 
@@ -377,26 +461,49 @@ fn fill_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 ```
 
-Why `gil_used = false` matters: without it, importing the module on a free-threaded build silently re-enables the GIL. Run `gil_check.py` again after importing `fill_sim` to prove it stays off.
+Why `gil_used = false` matters: without it, importing the module on a free-threaded build silently re-enables the GIL. Run `gil_check.py` in `.venv-ft` after building to prove it stays off.
 
-### 6.2 Build and install into the project venv
+### 6.2 Build one wheel per interpreter
+
+maturin (in the standard env) builds a wheel for any interpreter you point it at:
 
 ```bash
 cd ~/dev/obi-sweep
-uv run --python 3.14t maturin develop --release -m rust/fill_sim/Cargo.toml
+
+# standard 3.14
+uv run maturin build --release -m rust/fill_sim/Cargo.toml -i .venv/bin/python
+# free-threaded 3.14t
+uv run maturin build --release -m rust/fill_sim/Cargo.toml -i .venv-ft/bin/python
+
+ls rust/fill_sim/target/wheels/
+# expect one cp314 wheel and one cp314t wheel
 ```
 
-Repeat for the standard interpreter when benchmarking that column.
+Install each into its environment:
 
-### 6.3 Parity test (do this before benchmarking)
+```bash
+uv pip install --python .venv    rust/fill_sim/target/wheels/fill_sim-*-cp314-cp314-*.whl
+uv pip install --python .venv-ft --no-build rust/fill_sim/target/wheels/fill_sim-*-cp314-cp314t-*.whl
+```
 
-`tests/test_sim_parity.py`: for 50 random `Params`, assert Python and Rust return the same `trades` and `wins`, and `pnl` within 1e-9. A fast wrong answer is worthless.
+Rebuild and reinstall both after every Rust change (wrap it in a small `scripts/build_rust.sh`).
+
+### 6.3 Parity test (before benchmarking)
+
+`tests/test_sim_parity.py`: for 50 random `Params`, assert Python and Rust return the same `trades` and `wins`, and `pnl` within 1e-9. Run it in both envs:
+
+```bash
+uv run pytest tests/
+.venv-ft/bin/python -m pytest tests/    # needs: uv pip install --python .venv-ft --no-build pytest
+```
+
+A fast wrong answer is worthless.
 
 ### 6.4 Second benchmark row and flamegraph
 
-Same matrix as 5.4 with `--sim rust`. Then `py-spy record` again, saved as `results/flame_rust.svg`. The before/after pair goes in the README.
+Same matrix as 5.5 with `--sim rust`. Then `py-spy record` again, saved as `results/flame_rust.svg`. The before/after pair goes in the README.
 
-Note for the writeup: the Rust kernel releases the interpreter, so it should already scale on standard Python threads. The interesting comparison is how much free-threading adds on top, which depends on how much Python glue remains per run.
+Note for the writeup: the Rust kernel releases the interpreter, so it should already scale on standard-Python threads. The interesting comparison is how much free-threading adds on top, which depends on how much Python glue remains per run.
 
 ---
 
@@ -405,38 +512,41 @@ Note for the writeup: the Rust kernel releases the interpreter, so it should alr
 README order:
 1. One paragraph: what it is, the First Boston origin, what was measured.
 2. Benchmark table (filled in).
-3. Scaling curve chart.
+3. Scaling curve chart (1 to 8 workers, marking the 4-core boundary).
 4. Flamegraphs, before and after.
 5. Results chart: PnL by threshold and fee, showing where the edge dies against the spread.
-6. Findings: GIL behavior per library, surprises, what did not scale and why.
+6. Findings: the wheel probe and split-runtime decision, GIL behavior per library, the OOM on the Polars source build, what did not scale and why.
 7. Limits: one day of 2012 data proves the plumbing, not the alpha; 4-core box caps scaling; no queue-position modeling (fills assume you get the touch).
 
 ---
 
 ## 8. Phase 4 (optional)
 
-- **IB live collector** on Windows or Linux: IB Gateway plus `ib_async` (community successor to `ib_insync`), tick-by-tick bid/ask to Parquet in the same partition layout. Check current pacing rules in IB docs.
-- **Point-in-time join**: pull CPI release timestamps and first-print values from ALFRED, `join_asof` onto the tick stream, look at book depth and spread in the seconds around the print. Show first-print vs. revised values to illustrate lookahead bias.
-- **CI**: GitHub Actions with maturin to build wheels for Linux and Windows, including a free-threaded build target.
+- **IB live collector**: IB Gateway plus `ib_async` (community successor to `ib_insync`), tick-by-tick bid/ask to Parquet in the same partition layout. Runs in the standard env. Check current pacing rules in IB docs.
+- **Point-in-time join** (standard env, Polars `join_asof`): CPI release timestamps and first-print values from ALFRED onto the tick stream; look at depth and spread in the seconds around the print. Show first-print vs. revised values to illustrate lookahead bias.
+- **CI**: GitHub Actions with maturin to build `fill_sim` wheels for Linux and Windows, both cp314 and cp314t.
 - **GPU row**: vectorized sweep in JAX on CPU, then the same code on a few dollars of rented GPU time.
+- **Re-probe**: when Polars ships a `t` wheel, collapse back to one runtime and benchmark the difference.
 
 ---
 
 ## 9. Talking points this enables
 
 - "Backtest speed pays off in steps, not linearly. The goal is getting a run under the attention threshold so the researcher never leaves the loop."
+- "I probed wheel availability before committing. Polars and DuckDB had no free-threaded wheels, and a source build OOM'd, so I split the pipeline: features on standard CPython, sweep on 3.14t, Parquet as the contract between them."
 - "I benchmark first. The fill sim is branchy and sequential, so it went to Rust on CPU. The sweep is the vectorizable part, so that is the GPU candidate."
 - "On free-threaded Python, one undeclared extension silently brings the GIL back. I check `sys._is_gil_enabled()` at runtime and record it with every benchmark."
 - "As-of joins I know from production on Quartz and Sandra; here it is `join_asof` in Polars. Same concept as kdb+ `aj`."
 
 ---
 
-## 10. Today's checklist
+## 10. Next session checklist
 
-- [ ] apt packages, uv, rustup installed
-- [ ] 3.14, 3.14t, 3.15, 3.15t interpreters installed
-- [ ] Project skeleton, git init, first commit
-- [ ] `gil_check.py` run on both `t` builds, result written to NOTES.md
-- [ ] LOBSTER sample zip downloaded (start with one symbol, level 10)
-- [ ] Column layout verified against the LOBSTER README
-- [ ] Public GitHub repo created under McSavage
+- [ ] LOBSTER file sanity check (3.1), compare with the zip's README
+- [ ] Decide NaN handling for empty-touch rows
+- [ ] `scripts/gil_check.py` committed, run in both envs
+- [ ] `scripts/ingest_lobster.py` (standard env) writes book Parquet
+- [ ] `scripts/build_features.py` writes features Parquet
+- [ ] `io.py` loads features in `.venv-ft` without importing Polars
+- [ ] `sim_py.py` + `sweep.py` + `run_sweep.py`, first benchmark row
+- [ ] Commit and push after each step
